@@ -7,7 +7,7 @@ use windows::Win32::UI::Shell::{
 };
 
 const DEFAULT_CONFIG: &str = "\
-# Featherlay. Изменения применяются после перезапуска.
+# Featherlay. Всё это можно менять в меню оверлея: Alt+Z → Настройки.
 # Горячие клавиши: Ctrl, Alt, Shift, Win + клавиша (A-Z, 0-9, F1-F24, PrintScreen, Insert, Home, End, PageUp, PageDown, `).
 
 menu = Alt+Z
@@ -36,6 +36,8 @@ output_dir =
 hud_style = column
 # Угол: top-left, top-right, bottom-left, bottom-right.
 hud_position = top-left
+# Размер шрифта: small, medium, large.
+hud_size = medium
 show_fps = true
 show_cpu = true
 show_gpu = true
@@ -130,6 +132,46 @@ impl Corner {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HudSize {
+    Small,
+    Medium,
+    Large,
+}
+
+impl HudSize {
+    const ALL: [HudSize; 3] = [HudSize::Small, HudSize::Medium, HudSize::Large];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            HudSize::Small => "small",
+            HudSize::Medium => "medium",
+            HudSize::Large => "large",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            HudSize::Small => "мелкий",
+            HudSize::Medium => "средний",
+            HudSize::Large => "крупный",
+        }
+    }
+
+    /// Multiplier on top of the monitor's DPI scale.
+    pub fn factor(self) -> f32 {
+        match self {
+            HudSize::Small => 1.0,
+            HudSize::Medium => 1.3,
+            HudSize::Large => 1.65,
+        }
+    }
+
+    pub fn next(self) -> Self {
+        cycle(&Self::ALL, self)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Metric {
     Fps,
     Cpu,
@@ -188,6 +230,7 @@ fn cycle<T: Copy + PartialEq>(all: &[T], current: T) -> T {
 pub struct HudConfig {
     pub style: HudStyle,
     pub corner: Corner,
+    pub size: HudSize,
     shown: [bool; 6],
 }
 
@@ -263,6 +306,7 @@ impl Config {
             hud: HudConfig {
                 style: HudStyle::Column,
                 corner: Corner::TopLeft,
+                size: HudSize::Medium,
                 shown: [true; 6],
             },
             output_dir: known_folder(&FOLDERID_Videos).join("Featherlay"),
@@ -323,6 +367,11 @@ impl Config {
                     .into_iter()
                     .find(|corner| corner.key() == value)
                     .map(|corner| self.hud.corner = corner)
+                    .is_some(),
+                "hud_size" => HudSize::ALL
+                    .into_iter()
+                    .find(|size| size.key() == value)
+                    .map(|size| self.hud.size = size)
                     .is_some(),
                 "replay_seconds" => value
                     .parse()
@@ -399,6 +448,50 @@ fn parse_bool(value: &str) -> Option<bool> {
         "false" | "no" | "0" | "off" => Some(false),
         _ => None,
     }
+}
+
+/// A hotkey from a key press caught in the menu. `None` for keys the config format cannot
+/// spell, or for a bare letter or digit, which would fire while typing in a game chat.
+pub fn hotkey_from_press(modifiers: HOT_KEY_MODIFIERS, vk: u32) -> Option<Hotkey> {
+    let key = key_name(vk)?;
+    if modifiers.0 & !MOD_NOREPEAT.0 == 0 && key.len() == 1 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for (flag, name) in [
+        (MOD_CONTROL, "Ctrl"),
+        (MOD_ALT, "Alt"),
+        (MOD_SHIFT, "Shift"),
+        (MOD_WIN, "Win"),
+    ] {
+        if modifiers.0 & flag.0 != 0 {
+            parts.push(name.to_string());
+        }
+    }
+    parts.push(key);
+    parse_hotkey(&parts.join("+"))
+}
+
+fn key_name(vk: u32) -> Option<String> {
+    let code = u8::try_from(vk).ok()?;
+    if code.is_ascii_uppercase() || code.is_ascii_digit() {
+        return Some((code as char).to_string());
+    }
+    if (VK_F1.0 as u32..=VK_F24.0 as u32).contains(&vk) {
+        return Some(format!("F{}", vk - VK_F1.0 as u32 + 1));
+    }
+    let name = match VIRTUAL_KEY(vk as u16) {
+        VK_OEM_3 => "`",
+        VK_SNAPSHOT => "PrintScreen",
+        VK_INSERT => "Insert",
+        VK_HOME => "Home",
+        VK_END => "End",
+        VK_PRIOR => "PageUp",
+        VK_NEXT => "PageDown",
+        VK_PAUSE => "Pause",
+        _ => return None,
+    };
+    Some(name.to_string())
 }
 
 fn parse_hotkey(text: &str) -> Option<Hotkey> {
@@ -539,6 +632,27 @@ mod tests {
         assert_eq!(config.hud.corner, Corner::BottomRight);
         assert!(!config.hud.shows(Metric::Vram));
         assert!(config.hud.shows(Metric::Fps));
+    }
+
+    #[test]
+    fn builds_hotkeys_from_key_presses() {
+        let hotkey = hotkey_from_press(MOD_ALT | MOD_SHIFT, VK_F10.0 as u32).expect("hotkey");
+        assert_eq!(hotkey.label, "Alt+Shift+F10");
+        assert_eq!(hotkey.vk, VK_F10.0 as u32);
+        assert_eq!(
+            hotkey_from_press(MOD_CONTROL, 'Z' as u32)
+                .expect("hotkey")
+                .label,
+            "Ctrl+Z"
+        );
+        assert_eq!(
+            hotkey_from_press(HOT_KEY_MODIFIERS(0), VK_F9.0 as u32)
+                .expect("hotkey")
+                .label,
+            "F9"
+        );
+        assert!(hotkey_from_press(HOT_KEY_MODIFIERS(0), 'Z' as u32).is_none());
+        assert!(hotkey_from_press(MOD_ALT, VK_TAB.0 as u32).is_none());
     }
 
     #[test]

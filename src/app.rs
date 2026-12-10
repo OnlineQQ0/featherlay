@@ -5,11 +5,12 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::core::{w, Result, HSTRING, PWSTR};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
@@ -17,7 +18,10 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, ShellExecuteW,
+    FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{Config, Corner, Hotkey, Metric};
@@ -55,6 +59,8 @@ const HOTKEY_ACTIONS: [Action; 6] = [
 enum MenuPage {
     Main,
     Hud,
+    Settings,
+    Hotkeys,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -65,35 +71,45 @@ enum MenuItem {
     Replay,
     Hud,
     HudSettings,
-    Autostart,
     OpenFolder,
-    Settings,
+    SettingsPage,
     Quit,
     Back,
     Style,
     Position,
+    HudSize,
     Metric(Metric),
     AllowFps,
+    ReplayLength,
+    RecordingFps,
+    Bitrate,
+    RecordAudio,
+    ReplayOnStart,
+    HudOnStart,
+    Autostart,
+    OutputFolder,
+    HotkeysPage,
+    Hotkey(Action),
 }
 
-const MAIN_ITEMS: [MenuItem; 10] = [
+const MAIN_ITEMS: [MenuItem; 9] = [
     MenuItem::Screenshot,
     MenuItem::Recording,
     MenuItem::SaveReplay,
     MenuItem::Replay,
     MenuItem::Hud,
     MenuItem::HudSettings,
-    MenuItem::Autostart,
     MenuItem::OpenFolder,
-    MenuItem::Settings,
+    MenuItem::SettingsPage,
     MenuItem::Quit,
 ];
 
-const HUD_ITEMS: [MenuItem; 10] = [
+const HUD_ITEMS: [MenuItem; 11] = [
     MenuItem::Back,
     MenuItem::Hud,
     MenuItem::Style,
     MenuItem::Position,
+    MenuItem::HudSize,
     MenuItem::Metric(Metric::Fps),
     MenuItem::Metric(Metric::Cpu),
     MenuItem::Metric(Metric::Gpu),
@@ -101,6 +117,33 @@ const HUD_ITEMS: [MenuItem; 10] = [
     MenuItem::Metric(Metric::Vram),
     MenuItem::Metric(Metric::Ram),
 ];
+
+const SETTINGS_ITEMS: [MenuItem; 10] = [
+    MenuItem::Back,
+    MenuItem::ReplayLength,
+    MenuItem::RecordingFps,
+    MenuItem::Bitrate,
+    MenuItem::RecordAudio,
+    MenuItem::OutputFolder,
+    MenuItem::HotkeysPage,
+    MenuItem::Autostart,
+    MenuItem::ReplayOnStart,
+    MenuItem::HudOnStart,
+];
+
+const HOTKEY_ITEMS: [MenuItem; 7] = [
+    MenuItem::Back,
+    MenuItem::Hotkey(Action::Menu),
+    MenuItem::Hotkey(Action::Screenshot),
+    MenuItem::Hotkey(Action::ToggleRecording),
+    MenuItem::Hotkey(Action::SaveReplay),
+    MenuItem::Hotkey(Action::ToggleReplay),
+    MenuItem::Hotkey(Action::ToggleHud),
+];
+
+const REPLAY_LENGTHS: [u32; 7] = [15, 30, 60, 120, 180, 300, 600];
+const RECORDING_RATES: [u32; 3] = [30, 60, 120];
+const BITRATES: [u32; 6] = [0, 10, 20, 40, 60, 80];
 
 const MENU_WIDTH: f32 = 360.0;
 const MENU_HEADER: f32 = 56.0;
@@ -111,11 +154,15 @@ enum FpsState {
     Off,
     Running(FpsMonitor),
     NeedsAccess,
+    /// Already in the group, but the current logon token predates it.
+    NeedsSignIn,
     Failed,
 }
 
 struct MenuState {
     page: MenuPage,
+    /// The action whose new hotkey the next key press sets.
+    capturing: Option<Action>,
     previous_foreground: HWND,
     hover: usize,
     scale: f32,
@@ -181,7 +228,7 @@ impl App {
             config,
         };
 
-        app.register_hotkeys(hud_hwnd);
+        app.register_hotkeys();
         if let Some(first_note) = app.notes.first() {
             app.show_toast(first_note.clone());
         } else {
@@ -199,17 +246,43 @@ impl App {
         Ok(app)
     }
 
-    fn register_hotkeys(&mut self, hwnd: HWND) {
+    fn register_hotkeys(&mut self) {
+        self.notes = self.config.problems.clone();
         for action in HOTKEY_ACTIONS {
             let hotkey = self.hotkey(action).clone();
-            if unsafe { RegisterHotKey(Some(hwnd), action as i32, hotkey.modifiers, hotkey.vk) }
-                .is_err()
-            {
-                self.notes.push(format!(
-                    "{} занято другой программой (NVIDIA, Discord…) — смените в настройках",
-                    hotkey.label
-                ));
+            let registered = unsafe {
+                RegisterHotKey(
+                    Some(self.hud.hwnd),
+                    action as i32,
+                    hotkey.modifiers,
+                    hotkey.vk,
+                )
+            };
+            if registered.is_err() {
+                self.notes
+                    .push(format!("{} занято другой программой", hotkey.label));
             }
+        }
+    }
+
+    /// While a new hotkey is being pressed, the old ones must not fire (Alt+Z would close
+    /// the menu instead of being recorded).
+    fn unregister_hotkeys(&self) {
+        for action in HOTKEY_ACTIONS {
+            unsafe {
+                let _ = UnregisterHotKey(Some(self.hud.hwnd), action as i32);
+            }
+        }
+    }
+
+    fn hotkey_mut(&mut self, action: Action) -> &mut Hotkey {
+        match action {
+            Action::Menu => &mut self.config.menu,
+            Action::Screenshot => &mut self.config.screenshot,
+            Action::ToggleRecording => &mut self.config.toggle_recording,
+            Action::SaveReplay => &mut self.config.save_replay,
+            Action::ToggleReplay => &mut self.config.toggle_replay,
+            Action::ToggleHud => &mut self.config.toggle_hud,
         }
     }
 
@@ -454,13 +527,20 @@ impl App {
             (FpsState::Off, true) => {
                 self.fps = match FpsMonitor::start() {
                     Ok(monitor) => FpsState::Running(monitor),
+                    Err(StartError::NeedsAdmin) if crate::access::granted_after_sign_in() => {
+                        FpsState::NeedsSignIn
+                    }
                     Err(StartError::NeedsAdmin) => FpsState::NeedsAccess,
                     Err(StartError::Failed) => FpsState::Failed,
                 };
             }
-            (FpsState::Running(_) | FpsState::NeedsAccess | FpsState::Failed, false) => {
-                self.fps = FpsState::Off
-            }
+            (
+                FpsState::Running(_)
+                | FpsState::NeedsAccess
+                | FpsState::NeedsSignIn
+                | FpsState::Failed,
+                false,
+            ) => self.fps = FpsState::Off,
             _ => {}
         }
     }
@@ -521,7 +601,9 @@ impl App {
             FpsState::Running(monitor) => monitor
                 .current()
                 .map_or_else(dash, |fps| format!("{fps:.0}")),
-            FpsState::NeedsAccess | FpsState::Failed | FpsState::Off => dash(),
+            FpsState::NeedsAccess | FpsState::NeedsSignIn | FpsState::Failed | FpsState::Off => {
+                dash()
+            }
         };
         add(Metric::Fps, "FPS", fps);
         add(
@@ -571,7 +653,7 @@ impl App {
         let (monitor, scale) = monitor_geometry(monitor_of(self.target_window()));
         let placement = Placement {
             monitor,
-            scale,
+            scale: scale * self.config.hud.size.factor(),
             corner: self.config.hud.corner,
         };
         hud::draw_hud(
@@ -623,6 +705,7 @@ impl App {
         let (_, scale) = monitor_geometry(monitor_of(previous_foreground));
         self.menu_state = Some(MenuState {
             page: MenuPage::Main,
+            capturing: None,
             previous_foreground,
             hover: 0,
             scale,
@@ -653,6 +736,9 @@ impl App {
         let Some(state) = self.menu_state.take() else {
             return;
         };
+        if state.capturing.is_some() {
+            self.register_hotkeys();
+        }
         unsafe {
             let _ = ShowWindow(self.menu.hwnd, SW_HIDE);
             if restore_focus && !state.previous_foreground.is_invalid() {
@@ -668,26 +754,35 @@ impl App {
         }
     }
 
+    fn page(&self) -> MenuPage {
+        self.menu_state
+            .as_ref()
+            .map_or(MenuPage::Main, |state| state.page)
+    }
+
     fn menu_items(&self) -> Vec<MenuItem> {
-        let page = self.menu_state.as_ref().map(|state| state.page);
-        if page != Some(MenuPage::Hud) {
-            return MAIN_ITEMS.to_vec();
+        match self.page() {
+            MenuPage::Main => MAIN_ITEMS.to_vec(),
+            MenuPage::Settings => SETTINGS_ITEMS.to_vec(),
+            MenuPage::Hotkeys => HOTKEY_ITEMS.to_vec(),
+            MenuPage::Hud => {
+                let mut items = HUD_ITEMS.to_vec();
+                if matches!(self.fps, FpsState::NeedsAccess) {
+                    let fps_row = items
+                        .iter()
+                        .position(|item| *item == MenuItem::Metric(Metric::Fps))
+                        .unwrap_or(items.len() - 1);
+                    items.insert(fps_row + 1, MenuItem::AllowFps);
+                }
+                items
+            }
         }
-        let mut items = HUD_ITEMS.to_vec();
-        if matches!(self.fps, FpsState::NeedsAccess) {
-            let fps_row = items
-                .iter()
-                .position(|item| *item == MenuItem::Metric(Metric::Fps))
-                .unwrap_or(items.len() - 1);
-            items.insert(fps_row + 1, MenuItem::AllowFps);
-        }
-        items
     }
 
     fn menu_notes(&self) -> &[String] {
-        match self.menu_state.as_ref().map(|state| state.page) {
-            Some(MenuPage::Main) => &self.notes,
-            _ => &[],
+        match self.page() {
+            MenuPage::Main | MenuPage::Hotkeys => &self.notes,
+            MenuPage::Hud | MenuPage::Settings => &[],
         }
     }
 
@@ -703,32 +798,35 @@ impl App {
             let (state, color) = switch(enabled);
             (format!("{state} · {}", hotkey.label), color)
         };
+        let row = |label: &str, hint: String, color| (label.to_string(), hint, color, true);
+        let toggle = |label: &str, enabled: bool| {
+            let (hint, color) = switch(enabled);
+            row(label, hint, color)
+        };
+        let capturing = self.menu_state.as_ref().and_then(|state| state.capturing);
         match item {
-            MenuItem::Screenshot => (
-                "Скриншот".into(),
-                self.config.screenshot.label.clone(),
-                ui::MUTED,
-                true,
-            ),
+            MenuItem::Screenshot => {
+                row("Скриншот", self.config.screenshot.label.clone(), ui::MUTED)
+            }
             MenuItem::Recording => match self.recording_since {
-                Some(since) => (
-                    "Остановить запись".into(),
+                Some(since) => row(
+                    "Остановить запись",
                     format!("● {}", clock(since.elapsed())),
                     ui::RECORDING,
-                    true,
                 ),
-                None => (
-                    "Начать запись".into(),
+                None => row(
+                    "Начать запись",
                     self.config.toggle_recording.label.clone(),
                     ui::MUTED,
-                    true,
                 ),
             },
-            MenuItem::SaveReplay if self.replay_enabled => (
-                format!("Сохранить последние {} с", self.config.replay_seconds),
+            MenuItem::SaveReplay if self.replay_enabled => row(
+                &format!(
+                    "Сохранить последние {}",
+                    duration_title(self.config.replay_seconds)
+                ),
                 self.config.save_replay.label.clone(),
                 ui::MUTED,
-                true,
             ),
             MenuItem::SaveReplay => (
                 "Сохранить повтор".into(),
@@ -738,56 +836,79 @@ impl App {
             ),
             MenuItem::Replay => {
                 let (hint, color) = with_hotkey(self.replay_enabled, &self.config.toggle_replay);
-                ("Буфер повтора".into(), hint, color, true)
+                row("Буфер повтора", hint, color)
             }
             MenuItem::Hud => {
                 let (hint, color) = with_hotkey(self.hud_enabled, &self.config.toggle_hud);
-                ("Мониторинг".into(), hint, color, true)
+                row("Мониторинг", hint, color)
             }
-            MenuItem::HudSettings => ("Настроить мониторинг".into(), "›".into(), ui::MUTED, true),
-            MenuItem::OpenFolder => (
-                "Открыть папку с записями".into(),
-                String::new(),
-                ui::MUTED,
-                true,
-            ),
-            MenuItem::Settings => ("Все настройки".into(), "config.ini".into(), ui::MUTED, true),
-            MenuItem::Quit => ("Выход".into(), String::new(), ui::MUTED, true),
-            MenuItem::Back => ("‹ Назад".into(), String::new(), ui::MUTED, true),
-            MenuItem::Style => (
-                "Стиль".into(),
-                self.config.hud.style.title().into(),
+            MenuItem::HudSettings => row("Настроить мониторинг", "›".into(), ui::MUTED),
+            MenuItem::OpenFolder => row("Открыть папку с записями", String::new(), ui::MUTED),
+            MenuItem::SettingsPage => row("Настройки", "›".into(), ui::MUTED),
+            MenuItem::Quit => row("Выход", String::new(), ui::MUTED),
+            MenuItem::Back => row("‹ Назад", String::new(), ui::MUTED),
+            MenuItem::Style => row("Стиль", self.config.hud.style.title().into(), ui::TEXT),
+            MenuItem::Position => row("Положение", self.config.hud.corner.title().into(), ui::TEXT),
+            MenuItem::HudSize => row(
+                "Размер шрифта",
+                self.config.hud.size.title().into(),
                 ui::TEXT,
-                true,
-            ),
-            MenuItem::Position => (
-                "Положение".into(),
-                self.config.hud.corner.title().into(),
-                ui::TEXT,
-                true,
             ),
             MenuItem::Metric(Metric::Fps) if self.config.hud.shows(Metric::Fps) => {
                 let (hint, color) = match &self.fps {
                     FpsState::NeedsAccess => ("нет доступа", ui::WARNING),
+                    FpsState::NeedsSignIn => ("войдите в Windows заново", ui::WARNING),
                     FpsState::Failed => ("ETW недоступен", ui::WARNING),
                     FpsState::Running(_) | FpsState::Off => ("вкл", ui::ON),
                 };
-                (Metric::Fps.title().into(), hint.into(), color, true)
+                row(Metric::Fps.title(), hint.into(), color)
             }
-            MenuItem::Metric(metric) => {
-                let (hint, color) = switch(self.config.hud.shows(metric));
-                (metric.title().into(), hint, color, true)
-            }
-            MenuItem::AllowFps => (
-                "Разрешить FPS без администратора".into(),
+            MenuItem::Metric(metric) => toggle(metric.title(), self.config.hud.shows(metric)),
+            MenuItem::AllowFps => row(
+                "Разрешить FPS без администратора",
                 "один раз".into(),
                 ui::WARNING,
-                true,
             ),
-            MenuItem::Autostart => {
-                let (hint, color) = switch(self.autostart);
-                ("Запускать вместе с Windows".into(), hint, color, true)
+            MenuItem::ReplayLength => row(
+                "Длина повтора",
+                duration_title(self.config.replay_seconds),
+                ui::TEXT,
+            ),
+            MenuItem::RecordingFps => row(
+                "Частота кадров записи",
+                format!("{} к/с", self.config.fps),
+                ui::TEXT,
+            ),
+            MenuItem::Bitrate => row(
+                "Качество видео",
+                match self.config.bitrate_mbps {
+                    0 => "авто".into(),
+                    mbps => format!("{mbps} Мбит/с"),
+                },
+                ui::TEXT,
+            ),
+            MenuItem::RecordAudio => toggle("Записывать звук", self.config.record_audio),
+            MenuItem::ReplayOnStart => {
+                toggle("Буфер повтора при запуске", self.config.replay_on_start)
             }
+            MenuItem::HudOnStart => toggle("Мониторинг при запуске", self.config.hud_on_start),
+            MenuItem::Autostart => toggle("Запускать вместе с Windows", self.autostart),
+            MenuItem::OutputFolder => row(
+                "Папка для записей",
+                shorten_path(&self.config.output_dir, 26),
+                ui::TEXT,
+            ),
+            MenuItem::HotkeysPage => row("Горячие клавиши", "›".into(), ui::MUTED),
+            MenuItem::Hotkey(action) if capturing == Some(action) => row(
+                action_title(action),
+                "нажмите сочетание…".into(),
+                ui::WARNING,
+            ),
+            MenuItem::Hotkey(action) => row(
+                action_title(action),
+                self.hotkey(action).label.clone(),
+                ui::TEXT,
+            ),
         }
     }
 
@@ -795,7 +916,8 @@ impl App {
         let Some(state) = &self.menu_state else {
             return Ok(());
         };
-        let (scale, hover, page) = (state.scale, state.hover, state.page);
+        let (scale, hover, page, capturing) =
+            (state.scale, state.hover, state.page, state.capturing);
         let ((left, top, right, bottom), _) =
             monitor_geometry(monitor_of(state.previous_foreground));
         let items: Vec<_> = self
@@ -806,12 +928,21 @@ impl App {
         let notes = self.menu_notes().to_vec();
         let (heading, subtitle) = match page {
             MenuPage::Main => (
-                "Featherlay".to_string(),
+                "Featherlay",
                 format!("{} или Esc — закрыть", self.config.menu.label),
             ),
-            MenuPage::Hud => (
-                "Мониторинг".to_string(),
-                "Enter — переключить, Esc — назад".to_string(),
+            MenuPage::Hud => ("Мониторинг", "Enter — переключить, Esc — назад".to_string()),
+            MenuPage::Settings => (
+                "Настройки",
+                "Enter или ← → — изменить, Esc — назад".to_string(),
+            ),
+            MenuPage::Hotkeys if capturing.is_some() => (
+                "Горячие клавиши",
+                "Нажмите новое сочетание, Esc — отмена".to_string(),
+            ),
+            MenuPage::Hotkeys => (
+                "Горячие клавиши",
+                "Enter — назначить, Esc — назад".to_string(),
             ),
         };
         let width = (MENU_WIDTH * scale).ceil();
@@ -836,7 +967,7 @@ impl App {
                 canvas.rounded(0.0, 0.0, width, height, 10.0 * scale, ui::PANEL);
                 canvas.outline(0.0, 0.0, width, height, 10.0 * scale, ui::PANEL_BORDER);
                 canvas.text(
-                    &heading,
+                    heading,
                     &title,
                     [pad, 10.0 * scale, width - pad, 32.0 * scale],
                     ui::TEXT,
@@ -905,15 +1036,22 @@ impl App {
         let Some(state) = &mut self.menu_state else {
             return;
         };
-        if state.hover != index {
+        if state.capturing.is_none() && state.hover != index {
             state.hover = index;
             let _ = self.render_menu();
         }
     }
 
     pub fn on_menu_click(&mut self, y: i32) {
+        if self
+            .menu_state
+            .as_ref()
+            .is_some_and(|state| state.capturing.is_some())
+        {
+            return;
+        }
         if let Some(index) = self.item_at(y) {
-            self.activate(self.menu_items()[index]);
+            self.activate(self.menu_items()[index], true);
         }
     }
 
@@ -922,8 +1060,12 @@ impl App {
         let Some(state) = &mut self.menu_state else {
             return;
         };
+        if let Some(action) = state.capturing {
+            self.on_hotkey_press(action, key);
+            return;
+        }
         match key {
-            VK_ESCAPE if state.page == MenuPage::Hud => self.activate(MenuItem::Back),
+            VK_ESCAPE if state.page != MenuPage::Main => self.activate(MenuItem::Back, true),
             VK_ESCAPE => self.close_menu(true),
             VK_UP => {
                 state.hover = (state.hover + count - 1) % count;
@@ -933,12 +1075,75 @@ impl App {
                 state.hover = (state.hover + 1) % count;
                 let _ = self.render_menu();
             }
-            VK_RETURN | VK_SPACE => {
+            VK_RETURN | VK_SPACE | VK_RIGHT => {
                 let hover = state.hover;
-                self.activate(self.menu_items()[hover]);
+                self.activate(self.menu_items()[hover], true);
+            }
+            VK_LEFT => {
+                let hover = state.hover;
+                let item = self.menu_items()[hover];
+                if is_choice(item) {
+                    self.activate(item, false);
+                }
             }
             _ => {}
         }
+    }
+
+    fn on_hotkey_press(&mut self, action: Action, key: VIRTUAL_KEY) {
+        if key == VK_ESCAPE {
+            self.finish_capture();
+            return;
+        }
+        if matches!(
+            key,
+            VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | VK_CAPITAL
+        ) {
+            return;
+        }
+        let pressed = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+        let mut modifiers = HOT_KEY_MODIFIERS(0);
+        for (vk, flag) in [
+            (VK_CONTROL, MOD_CONTROL),
+            (VK_MENU, MOD_ALT),
+            (VK_SHIFT, MOD_SHIFT),
+            (VK_LWIN, MOD_WIN),
+            (VK_RWIN, MOD_WIN),
+        ] {
+            if pressed(vk) {
+                modifiers |= flag;
+            }
+        }
+        let Some(hotkey) = crate::config::hotkey_from_press(modifiers, key.0 as u32) else {
+            self.show_toast(
+                "Это сочетание не подходит: нужна клавиша с Ctrl, Alt, Shift или Win, либо F1–F24"
+                    .into(),
+            );
+            return;
+        };
+        let taken_by = HOTKEY_ACTIONS.into_iter().find(|other| {
+            let existing = self.hotkey(*other);
+            *other != action && existing.vk == hotkey.vk && existing.modifiers == hotkey.modifiers
+        });
+        if let Some(other) = taken_by {
+            self.show_toast(format!(
+                "{} уже назначено: «{}»",
+                hotkey.label,
+                action_title(other)
+            ));
+            return;
+        }
+        self.config.save_setting(action_key(action), &hotkey.label);
+        *self.hotkey_mut(action) = hotkey;
+        self.finish_capture();
+    }
+
+    fn finish_capture(&mut self) {
+        if let Some(state) = &mut self.menu_state {
+            state.capturing = None;
+        }
+        self.register_hotkeys();
+        self.refresh();
     }
 
     fn open_page(&mut self, page: MenuPage, hover: usize) {
@@ -948,7 +1153,26 @@ impl App {
         }
     }
 
-    fn activate(&mut self, item: MenuItem) {
+    /// Going back lands on the row that opened the page.
+    fn go_back(&mut self) {
+        let (parent, items, origin): (MenuPage, &[MenuItem], MenuItem) = match self.page() {
+            MenuPage::Main => return,
+            MenuPage::Hud => (MenuPage::Main, &MAIN_ITEMS, MenuItem::HudSettings),
+            MenuPage::Settings => (MenuPage::Main, &MAIN_ITEMS, MenuItem::SettingsPage),
+            MenuPage::Hotkeys => (MenuPage::Settings, &SETTINGS_ITEMS, MenuItem::HotkeysPage),
+        };
+        let hover = items.iter().position(|item| *item == origin).unwrap_or(0);
+        self.open_page(parent, hover);
+    }
+
+    /// Recording settings are read when a capture session starts.
+    fn note_applies_later(&mut self) {
+        if self.session.is_some() {
+            self.show_toast("Применится при следующем включении буфера или записи".into());
+        }
+    }
+
+    fn activate(&mut self, item: MenuItem, forward: bool) {
         match item {
             MenuItem::Screenshot => {
                 self.close_menu(true);
@@ -964,22 +1188,9 @@ impl App {
             MenuItem::Replay => self.toggle_replay(),
             MenuItem::Hud => self.toggle_hud(),
             MenuItem::HudSettings => self.open_page(MenuPage::Hud, 0),
-            MenuItem::AllowFps => {
-                self.close_menu(true);
-                self.show_toast("Подтвердите запрос Windows на права администратора".into());
-                crate::access::request(self.notifier.clone());
-            }
-            MenuItem::Autostart => match crate::autostart::set(!self.autostart) {
-                Ok(()) => self.autostart = !self.autostart,
-                Err(error) => self.show_toast(format!("Не удалось изменить автозапуск: {error}")),
-            },
-            MenuItem::Back => {
-                let hover = MAIN_ITEMS
-                    .iter()
-                    .position(|item| *item == MenuItem::HudSettings)
-                    .unwrap_or(0);
-                self.open_page(MenuPage::Main, hover);
-            }
+            MenuItem::SettingsPage => self.open_page(MenuPage::Settings, 0),
+            MenuItem::HotkeysPage => self.open_page(MenuPage::Hotkeys, 0),
+            MenuItem::Back => self.go_back(),
             MenuItem::Style => {
                 self.config.hud.style = self.config.hud.style.next();
                 self.config
@@ -990,20 +1201,88 @@ impl App {
                 self.config
                     .save_setting("hud_position", self.config.hud.corner.key());
             }
+            MenuItem::HudSize => {
+                self.config.hud.size = self.config.hud.size.next();
+                self.config
+                    .save_setting("hud_size", self.config.hud.size.key());
+            }
             MenuItem::Metric(metric) => {
                 let shown = self.config.hud.toggle(metric);
                 self.config
                     .save_setting(metric.key(), if shown { "true" } else { "false" });
                 self.sync_fps();
             }
+            MenuItem::AllowFps => {
+                self.close_menu(true);
+                self.show_toast("Подтвердите запрос Windows на права администратора".into());
+                crate::access::request(self.notifier.clone());
+            }
+            MenuItem::ReplayLength => {
+                self.config.replay_seconds =
+                    step_choice(&REPLAY_LENGTHS, self.config.replay_seconds, forward);
+                self.config
+                    .save_setting("replay_seconds", &self.config.replay_seconds.to_string());
+                self.note_applies_later();
+            }
+            MenuItem::RecordingFps => {
+                self.config.fps = step_choice(&RECORDING_RATES, self.config.fps, forward);
+                self.config
+                    .save_setting("fps", &self.config.fps.to_string());
+                self.note_applies_later();
+            }
+            MenuItem::Bitrate => {
+                self.config.bitrate_mbps =
+                    step_choice(&BITRATES, self.config.bitrate_mbps, forward);
+                self.config
+                    .save_setting("bitrate_mbps", &self.config.bitrate_mbps.to_string());
+                self.note_applies_later();
+            }
+            MenuItem::RecordAudio => {
+                self.config.record_audio = !self.config.record_audio;
+                self.config
+                    .save_setting("record_audio", bool_text(self.config.record_audio));
+                self.note_applies_later();
+            }
+            MenuItem::ReplayOnStart => {
+                self.config.replay_on_start = !self.config.replay_on_start;
+                self.config
+                    .save_setting("replay_on_start", bool_text(self.config.replay_on_start));
+            }
+            MenuItem::HudOnStart => {
+                self.config.hud_on_start = !self.config.hud_on_start;
+                self.config
+                    .save_setting("hud_on_start", bool_text(self.config.hud_on_start));
+            }
+            MenuItem::Autostart => match crate::autostart::set(!self.autostart) {
+                Ok(()) => self.autostart = !self.autostart,
+                Err(error) => self.show_toast(format!("Не удалось изменить автозапуск: {error}")),
+            },
+            MenuItem::OutputFolder => {
+                self.close_menu(false);
+                match pick_folder(&self.config.output_dir) {
+                    Ok(Some(folder)) => {
+                        self.config
+                            .save_setting("output_dir", &folder.display().to_string());
+                        self.show_toast(format!(
+                            "Записи сохраняются в {}",
+                            shorten_path(&folder, 48)
+                        ));
+                        self.config.output_dir = folder;
+                    }
+                    Ok(None) => {}
+                    Err(error) => self.show_toast(format!("Не удалось выбрать папку: {error}")),
+                }
+            }
+            MenuItem::Hotkey(action) => {
+                self.unregister_hotkeys();
+                if let Some(state) = &mut self.menu_state {
+                    state.capturing = Some(action);
+                }
+            }
             MenuItem::OpenFolder => {
                 self.close_menu(false);
                 let _ = std::fs::create_dir_all(&self.config.output_dir);
                 shell_open(&HSTRING::from(self.config.output_dir.as_path()));
-            }
-            MenuItem::Settings => {
-                self.close_menu(false);
-                shell_open(&HSTRING::from(self.config.path.as_path()));
             }
             MenuItem::Quit => {
                 self.close_menu(true);
@@ -1024,6 +1303,107 @@ impl App {
         for thread in self.finished_sessions.drain(..) {
             let _ = thread.join();
         }
+    }
+}
+
+fn action_title(action: Action) -> &'static str {
+    match action {
+        Action::Menu => "Открыть меню",
+        Action::Screenshot => "Скриншот",
+        Action::ToggleRecording => "Начать / остановить запись",
+        Action::SaveReplay => "Сохранить повтор",
+        Action::ToggleReplay => "Буфер повтора",
+        Action::ToggleHud => "Мониторинг",
+    }
+}
+
+fn action_key(action: Action) -> &'static str {
+    match action {
+        Action::Menu => "menu",
+        Action::Screenshot => "screenshot",
+        Action::ToggleRecording => "toggle_recording",
+        Action::SaveReplay => "save_replay",
+        Action::ToggleReplay => "toggle_replay",
+        Action::ToggleHud => "toggle_hud",
+    }
+}
+
+fn is_choice(item: MenuItem) -> bool {
+    matches!(
+        item,
+        MenuItem::ReplayLength | MenuItem::RecordingFps | MenuItem::Bitrate
+    )
+}
+
+/// The next (or previous) preset, wrapping around; a hand-edited value outside the presets
+/// steps to the nearest one in that direction.
+fn step_choice(choices: &[u32], current: u32, forward: bool) -> u32 {
+    let (first, last) = (choices[0], choices[choices.len() - 1]);
+    if forward {
+        choices
+            .iter()
+            .copied()
+            .find(|&v| v > current)
+            .unwrap_or(first)
+    } else {
+        choices
+            .iter()
+            .rev()
+            .copied()
+            .find(|&v| v < current)
+            .unwrap_or(last)
+    }
+}
+
+fn duration_title(seconds: u32) -> String {
+    match (seconds / 60, seconds % 60) {
+        (0, s) => format!("{s} с"),
+        (m, 0) => format!("{m} мин"),
+        (m, s) => format!("{m} мин {s} с"),
+    }
+}
+
+fn bool_text(value: bool) -> &'static str {
+    if value {
+        "true"
+    } else {
+        "false"
+    }
+}
+
+/// Keeps the end of a long path, where the distinguishing folder names are.
+fn shorten_path(path: &std::path::Path, max_chars: usize) -> String {
+    let text = path.display().to_string();
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text;
+    }
+    let tail: String = text.chars().skip(count - (max_chars - 1)).collect();
+    format!("…{tail}")
+}
+
+/// `Ok(None)` when the user cancels the dialog.
+fn pick_folder(current: &std::path::Path) -> Result<Option<PathBuf>> {
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        dialog.SetOptions(dialog.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM)?;
+        dialog.SetTitle(w!("Папка для записей и скриншотов"))?;
+        if let Ok(folder) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(current), None)
+        {
+            let _ = dialog.SetFolder(&folder);
+        }
+        if let Err(error) = dialog.Show(None) {
+            if error.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(error);
+        }
+        let name = dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as *const _));
+        Ok(Some(PathBuf::from(path?)))
     }
 }
 
@@ -1141,6 +1521,24 @@ pub fn lparam_y(lparam: LPARAM) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn steps_through_presets_and_wraps() {
+        assert_eq!(step_choice(&REPLAY_LENGTHS, 60, true), 120);
+        assert_eq!(step_choice(&REPLAY_LENGTHS, 600, true), 15);
+        assert_eq!(step_choice(&REPLAY_LENGTHS, 15, false), 600);
+        assert_eq!(step_choice(&REPLAY_LENGTHS, 90, false), 60);
+    }
+
+    #[test]
+    fn formats_durations_and_paths() {
+        assert_eq!(duration_title(45), "45 с");
+        assert_eq!(duration_title(120), "2 мин");
+        assert_eq!(duration_title(90), "1 мин 30 с");
+        let long = std::path::Path::new(r"D:\Videos\Games\Featherlay");
+        assert_eq!(shorten_path(long, 12), "…\\Featherlay");
+        assert_eq!(shorten_path(long, 100), r"D:\Videos\Games\Featherlay");
+    }
 
     #[test]
     fn clock_switches_to_hours_after_an_hour() {

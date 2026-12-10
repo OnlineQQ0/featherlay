@@ -10,11 +10,12 @@ use windows::Win32::Foundation::{
     CloseHandle, LocalFree, ERROR_CANCELLED, E_FAIL, HANDLE, HLOCAL, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::NetManagement::{
-    NetLocalGroupAddMembers, LOCALGROUP_MEMBERS_INFO_0,
+    NetApiBufferFree, NetLocalGroupAddMembers, NetLocalGroupGetMembers, LOCALGROUP_MEMBERS_INFO_0,
+    MAX_PREFERRED_LENGTH,
 };
 use windows::Win32::Security::Authorization::{ConvertSidToStringSidW, ConvertStringSidToSidW};
 use windows::Win32::Security::{
-    CreateWellKnownSid, GetTokenInformation, LookupAccountSidW, TokenUser,
+    CreateWellKnownSid, EqualSid, GetTokenInformation, LookupAccountSidW, TokenUser,
     WinBuiltinPerfLoggingUsersSid, PSID, SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Threading::{
@@ -80,6 +81,16 @@ fn run_elevated_helper() -> Result<i32> {
 }
 
 fn current_user_sid() -> Result<String> {
+    with_user_sid(|sid| unsafe {
+        let mut text = PWSTR::null();
+        ConvertSidToStringSidW(sid, &mut text)?;
+        let string = text.to_string();
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        Ok(string?)
+    })
+}
+
+fn with_user_sid<T>(use_sid: impl FnOnce(PSID) -> Result<T>) -> Result<T> {
     unsafe {
         let mut token = HANDLE::default();
         OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token)?;
@@ -97,12 +108,50 @@ fn current_user_sid() -> Result<String> {
         let _ = CloseHandle(token);
         queried?;
         let user = &*(buffer.as_ptr() as *const TOKEN_USER);
-        let mut text = PWSTR::null();
-        ConvertSidToStringSidW(user.User.Sid, &mut text)?;
-        let sid = text.to_string();
-        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
-        Ok(sid?)
+        use_sid(user.User.Sid)
     }
+}
+
+/// Called after ETW refused access. If the user is already in the group, the access was
+/// granted after this Windows sign-in, and the logon token only picks it up at the next one.
+pub fn granted_after_sign_in() -> bool {
+    match user_in_group() {
+        Ok(member) => member,
+        Err(error) => {
+            crate::notify::log(&format!(
+                "Проверка группы журналов производительности: {error}"
+            ));
+            false
+        }
+    }
+}
+
+fn user_in_group() -> Result<bool> {
+    let group = HSTRING::from(performance_log_users_name()?);
+    with_user_sid(|user| unsafe {
+        let mut buffer: *mut u8 = std::ptr::null_mut();
+        let (mut read, mut total) = (0u32, 0u32);
+        let status = NetLocalGroupGetMembers(
+            None,
+            &group,
+            0,
+            &mut buffer,
+            MAX_PREFERRED_LENGTH,
+            &mut read,
+            &mut total,
+            None,
+        );
+        if status != 0 {
+            return Err(WIN32_ERROR(status).into());
+        }
+        let members =
+            std::slice::from_raw_parts(buffer as *const LOCALGROUP_MEMBERS_INFO_0, read as usize);
+        let found = members
+            .iter()
+            .any(|member| EqualSid(member.lgrmi0_sid, user).is_ok());
+        NetApiBufferFree(Some(buffer.cast()));
+        Ok(found)
+    })
 }
 
 /// Runs in the elevated helper. Returns the process exit code.
@@ -178,5 +227,6 @@ mod tests {
     fn resolves_group_name_and_user_sid() {
         assert!(!performance_log_users_name().expect("group name").is_empty());
         assert!(current_user_sid().expect("user sid").starts_with("S-1-5-"));
+        user_in_group().expect("group membership query");
     }
 }

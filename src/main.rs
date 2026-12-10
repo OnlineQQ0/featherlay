@@ -79,6 +79,9 @@ fn create_overlay_window(extra_style: WINDOW_EX_STYLE) -> Result<HWND> {
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
+            // Without a class cursor Windows keeps whatever was shown last, typically the
+            // "app starting" spinner from launching this process.
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()
         };
         // Fails harmlessly with "class already exists" for the later windows.
