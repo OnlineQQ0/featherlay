@@ -11,6 +11,7 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows::Win32::UI::Shell::{SHQueryUserNotificationState, QUNS_RUNNING_D3D_FULL_SCREEN};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Posted to the overlay with the new foreground window in `wParam`.
@@ -128,6 +129,110 @@ pub fn restore(original: &Original) {
     }
 }
 
+/// Whether other programs' windows can appear over a game window.
+pub enum GameScreen {
+    Shared,
+    /// An OpenGL driver gave the game the whole screen because its window covers the
+    /// monitor exactly; a window one row taller is composed by Windows again.
+    OpenGlExclusive,
+    /// Exclusive Direct3D, or an API we cannot tell: nothing can be drawn over it.
+    Exclusive,
+}
+
+pub fn game_screen(hwnd: HWND) -> GameScreen {
+    if !covers_monitor(hwnd) || !screen_is_exclusive() {
+        return GameScreen::Shared;
+    }
+    if draws_with_opengl(hwnd) {
+        GameScreen::OpenGlExclusive
+    } else {
+        GameScreen::Exclusive
+    }
+}
+
+/// A frameless window exactly the size of its monitor: how games go fullscreen.
+pub fn covers_monitor(hwnd: HWND) -> bool {
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32;
+    let mut rect = RECT::default();
+    unsafe {
+        let _ = GetWindowRect(hwnd, &mut rect);
+    }
+    !unsafe { IsIconic(hwnd) }.as_bool()
+        && style & (WS_BORDER.0 | WS_DLGFRAME.0 | WS_CHILD.0) == 0
+        && rect == monitor_rect(hwnd)
+}
+
+/// What Windows reports while one program has the screen to itself.
+fn screen_is_exclusive() -> bool {
+    unsafe { SHQueryUserNotificationState() }
+        .is_ok_and(|state| state == QUNS_RUNNING_D3D_FULL_SCREEN)
+}
+
+/// Minecraft and other games built on GLFW or LWJGL draw with OpenGL. The window class
+/// tells that without opening the game's process, which anti-cheats object to.
+fn draws_with_opengl(hwnd: HWND) -> bool {
+    let mut class = [0u16; 32];
+    let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    matches!(
+        String::from_utf16_lossy(&class[..length]).as_str(),
+        "GLFW30" | "LWJGL"
+    )
+}
+
+/// A game window made one row taller than its monitor, and the size to put back.
+pub struct Extended {
+    pub hwnd: HWND,
+    rect: RECT,
+}
+
+pub fn extend_past_screen(hwnd: HWND) -> Result<Extended> {
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(hwnd, &mut rect)?;
+        SetWindowPos(
+            hwnd,
+            None,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top + 1,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        )?;
+    }
+    Ok(Extended { hwnd, rect })
+}
+
+impl Extended {
+    pub fn is_open(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+    }
+
+    pub fn restore(&self) {
+        // Resizing a minimized window brings it back on screen; a game refits itself to
+        // the monitor when restored anyway.
+        if !self.is_open() || unsafe { IsIconic(self.hwnd) }.as_bool() {
+            return;
+        }
+        let RECT {
+            left,
+            top,
+            right,
+            bottom,
+        } = self.rect;
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                left,
+                top,
+                right - left,
+                bottom - top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+}
+
 static LISTENER: AtomicIsize = AtomicIsize::new(0);
 
 /// Reports foreground changes, so a remembered game is made borderless as soon as its
@@ -204,6 +309,57 @@ mod tests {
             GetWindowRect(hwnd, &mut rect).expect("rect");
             assert_eq!((rect.right - rect.left, rect.bottom - rect.top), (640, 360));
             DestroyWindow(hwnd).expect("destroy");
+        }
+    }
+
+    #[test]
+    fn extends_a_fullscreen_window_by_one_row_and_back() {
+        unsafe {
+            let instance = GetModuleHandleW(None).expect("module");
+            // Never shown, so the test does not flash over the screen.
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("Featherlay fullscreen test"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+            .expect("test window");
+            let monitor = monitor_rect(hwnd);
+            let (width, height) = (monitor.right - monitor.left, monitor.bottom - monitor.top);
+            SetWindowPos(
+                hwnd,
+                None,
+                monitor.left,
+                monitor.top,
+                width,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+            .expect("cover monitor");
+            assert!(covers_monitor(hwnd));
+            assert!(!draws_with_opengl(hwnd));
+
+            let extended = extend_past_screen(hwnd).expect("extend");
+            let mut rect = RECT::default();
+            GetWindowRect(hwnd, &mut rect).expect("rect");
+            assert_eq!(
+                (rect.right - rect.left, rect.bottom - rect.top),
+                (width, height + 1)
+            );
+            assert!(!covers_monitor(hwnd));
+
+            extended.restore();
+            assert!(covers_monitor(hwnd));
+            DestroyWindow(hwnd).expect("destroy");
+            assert!(!extended.is_open());
         }
     }
 }

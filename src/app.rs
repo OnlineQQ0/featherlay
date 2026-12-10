@@ -200,6 +200,7 @@ pub struct App {
     last_target: HWND,
     autostart: bool,
     borderless: Vec<crate::borderless::Original>,
+    extended: Vec<crate::borderless::Extended>,
 }
 
 impl App {
@@ -236,6 +237,7 @@ impl App {
             last_target: HWND::default(),
             autostart: crate::autostart::is_enabled(),
             borderless: Vec::new(),
+            extended: Vec::new(),
             config,
         };
 
@@ -637,6 +639,7 @@ impl App {
     }
 
     fn refresh(&mut self) {
+        self.sync_game_screen();
         self.update_timer();
         if let Err(error) = self.render_hud() {
             crate::notify::log(&format!("HUD: {error}"));
@@ -780,8 +783,52 @@ impl App {
 
     // ---------- menu ----------
 
+    /// While the menu or the HUD is on screen, an OpenGL game in fullscreen is kept one row
+    /// taller than the monitor so its driver cannot take the screen exclusively. Once
+    /// nothing of ours is shown, the game gets its exact size, and full speed, back.
+    fn sync_game_screen(&mut self) {
+        if self.menu_state.is_none() && !self.hud_enabled {
+            for window in self.extended.drain(..) {
+                window.restore();
+            }
+            return;
+        }
+        self.extended.retain(crate::borderless::Extended::is_open);
+        let game = self.target_window();
+        let known = self.extended.iter().position(|window| window.hwnd == game);
+        let needs_extending = match known {
+            // Games snap back to the exact screen size when restored after Alt+Tab.
+            Some(_) => crate::borderless::covers_monitor(game),
+            None => matches!(
+                crate::borderless::game_screen(game),
+                crate::borderless::GameScreen::OpenGlExclusive
+            ),
+        };
+        if !needs_extending {
+            return;
+        }
+        match crate::borderless::extend_past_screen(game) {
+            Ok(window) => match known {
+                Some(index) => self.extended[index] = window,
+                None => self.extended.push(window),
+            },
+            Err(error) => crate::notify::log(&format!("Окно игры: {error}")),
+        }
+    }
+
     fn open_menu(&mut self) {
         let previous_foreground = self.target_window();
+        if matches!(
+            crate::borderless::game_screen(previous_foreground),
+            crate::borderless::GameScreen::Exclusive
+        ) {
+            // Nothing shows over an exclusive game, and an invisible menu would only take
+            // the game's keys and clicks.
+            self.show_toast(
+                "Игра в эксклюзивном полноэкранном режиме — переключите её в оконный".into(),
+            );
+            return;
+        }
         let (_, scale) = monitor_geometry(monitor_of(previous_foreground));
         self.menu_state = Some(MenuState {
             page: MenuPage::Main,
@@ -795,6 +842,7 @@ impl App {
             self.menu_state = None;
             return;
         }
+        self.sync_game_screen();
         show_on_top(self.menu.hwnd);
         crate::keyboard::start(self.menu.hwnd);
         self.update_timer();
@@ -809,6 +857,7 @@ impl App {
             self.register_hotkeys();
         }
         hide(self.menu.hwnd);
+        self.sync_game_screen();
     }
 
     /// The menu never takes focus, so switching to another window (Alt+Tab, a click
@@ -1403,6 +1452,9 @@ impl App {
     /// Closes the capture channel and waits so an active recording is finalized into a playable file.
     pub fn shutdown(&mut self) {
         self.menu_state = None;
+        for window in self.extended.drain(..) {
+            window.restore();
+        }
         self.fps = FpsState::Off;
         if let Some(session) = self.session.take() {
             drop(session.commands);
