@@ -3,6 +3,7 @@ name = "featherlay"
 version = "0.1.0"
 edition = "2021"
 description = "Lightweight in-game overlay for Windows: performance HUD, screenshots, recording and instant replay"
+license = "MIT"
 
 [dependencies.windows]
 version = "0.62"

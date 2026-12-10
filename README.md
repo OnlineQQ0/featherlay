@@ -59,3 +59,7 @@ cargo build --release
 ```
 
 Готовый файл: `target\release\featherlay.exe`.
+
+## Лицензия
+
+MIT, см. [LICENSE](LICENSE).
