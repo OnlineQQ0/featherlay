@@ -65,6 +65,7 @@ enum MenuItem {
     Replay,
     Hud,
     HudSettings,
+    Autostart,
     OpenFolder,
     Settings,
     Quit,
@@ -72,15 +73,17 @@ enum MenuItem {
     Style,
     Position,
     Metric(Metric),
+    AllowFps,
 }
 
-const MAIN_ITEMS: [MenuItem; 9] = [
+const MAIN_ITEMS: [MenuItem; 10] = [
     MenuItem::Screenshot,
     MenuItem::Recording,
     MenuItem::SaveReplay,
     MenuItem::Replay,
     MenuItem::Hud,
     MenuItem::HudSettings,
+    MenuItem::Autostart,
     MenuItem::OpenFolder,
     MenuItem::Settings,
     MenuItem::Quit,
@@ -107,7 +110,8 @@ const MENU_NOTE: f32 = 18.0;
 enum FpsState {
     Off,
     Running(FpsMonitor),
-    Unavailable(&'static str),
+    NeedsAccess,
+    Failed,
 }
 
 struct MenuState {
@@ -144,6 +148,7 @@ pub struct App {
     notes: Vec<String>,
     timer_running: bool,
     last_target: HWND,
+    autostart: bool,
 }
 
 impl App {
@@ -172,6 +177,7 @@ impl App {
             notes: config.problems.clone(),
             timer_running: false,
             last_target: HWND::default(),
+            autostart: crate::autostart::is_enabled(),
             config,
         };
 
@@ -448,13 +454,13 @@ impl App {
             (FpsState::Off, true) => {
                 self.fps = match FpsMonitor::start() {
                     Ok(monitor) => FpsState::Running(monitor),
-                    Err(StartError::NeedsAdmin) => {
-                        FpsState::Unavailable("нужны права администратора")
-                    }
-                    Err(StartError::Failed) => FpsState::Unavailable("ETW недоступен"),
+                    Err(StartError::NeedsAdmin) => FpsState::NeedsAccess,
+                    Err(StartError::Failed) => FpsState::Failed,
                 };
             }
-            (FpsState::Running(_) | FpsState::Unavailable(_), false) => self.fps = FpsState::Off,
+            (FpsState::Running(_) | FpsState::NeedsAccess | FpsState::Failed, false) => {
+                self.fps = FpsState::Off
+            }
             _ => {}
         }
     }
@@ -515,7 +521,7 @@ impl App {
             FpsState::Running(monitor) => monitor
                 .current()
                 .map_or_else(dash, |fps| format!("{fps:.0}")),
-            FpsState::Unavailable(_) | FpsState::Off => dash(),
+            FpsState::NeedsAccess | FpsState::Failed | FpsState::Off => dash(),
         };
         add(Metric::Fps, "FPS", fps);
         add(
@@ -662,11 +668,20 @@ impl App {
         }
     }
 
-    fn menu_items(&self) -> &'static [MenuItem] {
-        match self.menu_state.as_ref().map(|state| state.page) {
-            Some(MenuPage::Hud) => &HUD_ITEMS,
-            _ => &MAIN_ITEMS,
+    fn menu_items(&self) -> Vec<MenuItem> {
+        let page = self.menu_state.as_ref().map(|state| state.page);
+        if page != Some(MenuPage::Hud) {
+            return MAIN_ITEMS.to_vec();
         }
+        let mut items = HUD_ITEMS.to_vec();
+        if matches!(self.fps, FpsState::NeedsAccess) {
+            let fps_row = items
+                .iter()
+                .position(|item| *item == MenuItem::Metric(Metric::Fps))
+                .unwrap_or(items.len() - 1);
+            items.insert(fps_row + 1, MenuItem::AllowFps);
+        }
+        items
     }
 
     fn menu_notes(&self) -> &[String] {
@@ -752,19 +767,26 @@ impl App {
                 true,
             ),
             MenuItem::Metric(Metric::Fps) if self.config.hud.shows(Metric::Fps) => {
-                match &self.fps {
-                    FpsState::Unavailable(reason) => (
-                        Metric::Fps.title().into(),
-                        (*reason).into(),
-                        ui::WARNING,
-                        true,
-                    ),
-                    _ => (Metric::Fps.title().into(), "вкл".into(), ui::ON, true),
-                }
+                let (hint, color) = match &self.fps {
+                    FpsState::NeedsAccess => ("нет доступа", ui::WARNING),
+                    FpsState::Failed => ("ETW недоступен", ui::WARNING),
+                    FpsState::Running(_) | FpsState::Off => ("вкл", ui::ON),
+                };
+                (Metric::Fps.title().into(), hint.into(), color, true)
             }
             MenuItem::Metric(metric) => {
                 let (hint, color) = switch(self.config.hud.shows(metric));
                 (metric.title().into(), hint, color, true)
+            }
+            MenuItem::AllowFps => (
+                "Разрешить FPS без администратора".into(),
+                "один раз".into(),
+                ui::WARNING,
+                true,
+            ),
+            MenuItem::Autostart => {
+                let (hint, color) = switch(self.autostart);
+                ("Запускать вместе с Windows".into(), hint, color, true)
             }
         }
     }
@@ -942,6 +964,15 @@ impl App {
             MenuItem::Replay => self.toggle_replay(),
             MenuItem::Hud => self.toggle_hud(),
             MenuItem::HudSettings => self.open_page(MenuPage::Hud, 0),
+            MenuItem::AllowFps => {
+                self.close_menu(true);
+                self.show_toast("Подтвердите запрос Windows на права администратора".into());
+                crate::access::request(self.notifier.clone());
+            }
+            MenuItem::Autostart => match crate::autostart::set(!self.autostart) {
+                Ok(()) => self.autostart = !self.autostart,
+                Err(error) => self.show_toast(format!("Не удалось изменить автозапуск: {error}")),
+            },
             MenuItem::Back => {
                 let hover = MAIN_ITEMS
                     .iter()

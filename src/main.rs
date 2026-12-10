@@ -1,6 +1,8 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod access;
 mod app;
+mod autostart;
 mod capture;
 mod config;
 mod fps;
@@ -33,6 +35,12 @@ thread_local! {
 }
 
 fn main() -> Result<()> {
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(access::GRANT_ARGUMENT) {
+        let user_sid = arguments.next().unwrap_or_default();
+        std::process::exit(access::grant(&user_sid));
+    }
+
     unsafe {
         let _instance = CreateMutexW(None, true, w!("Local\\Featherlay.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
