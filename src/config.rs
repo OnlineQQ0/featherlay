@@ -30,6 +30,8 @@ replay_on_start = false
 hud_on_start = false
 # Папка для скриншотов и видео. Пусто = Видео\\Featherlay.
 output_dir =
+# Игры, окно которых Featherlay разворачивает без рамки (имена exe через запятую).
+borderless_games =
 
 # Мониторинг. Эти параметры меняются и из меню оверлея.
 # Стиль: text (только текст), line (одна строка), column (колонка), big-fps (крупный FPS).
@@ -259,6 +261,8 @@ pub struct Config {
     pub record_audio: bool,
     pub replay_on_start: bool,
     pub hud_on_start: bool,
+    /// Lowercase exe names without extension.
+    pub borderless_games: Vec<String>,
     pub hud: HudConfig,
     pub output_dir: PathBuf,
     pub path: PathBuf,
@@ -303,6 +307,7 @@ impl Config {
             record_audio: true,
             replay_on_start: false,
             hud_on_start: false,
+            borderless_games: Vec::new(),
             hud: HudConfig {
                 style: HudStyle::Column,
                 corner: Corner::TopLeft,
@@ -390,6 +395,14 @@ impl Config {
                     .map(|v| self.replay_on_start = v)
                     .is_some(),
                 "hud_on_start" => parse_bool(value).map(|v| self.hud_on_start = v).is_some(),
+                "borderless_games" => {
+                    self.borderless_games = value
+                        .split(',')
+                        .map(|game| game.trim().to_lowercase())
+                        .filter(|game| !game.is_empty())
+                        .collect();
+                    true
+                }
                 "output_dir" => {
                     if !value.is_empty() {
                         self.output_dir = PathBuf::from(value);

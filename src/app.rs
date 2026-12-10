@@ -32,7 +32,6 @@ use crate::recorder::{self, Command, Settings};
 use crate::stats::{Snapshot, SystemStats};
 use crate::ui::{self, Canvas, Font, LayeredWindow, Painter};
 
-pub const WM_APP_MENU_LOST: u32 = WM_APP + 2;
 const HUD_TIMER: usize = 1;
 const TOAST_DURATION: Duration = Duration::from_secs(4);
 
@@ -71,6 +70,7 @@ enum MenuItem {
     Replay,
     Hud,
     HudSettings,
+    Borderless,
     OpenFolder,
     SettingsPage,
     Quit,
@@ -90,15 +90,17 @@ enum MenuItem {
     OutputFolder,
     HotkeysPage,
     Hotkey(Action),
+    Uninstall,
 }
 
-const MAIN_ITEMS: [MenuItem; 9] = [
+const MAIN_ITEMS: [MenuItem; 10] = [
     MenuItem::Screenshot,
     MenuItem::Recording,
     MenuItem::SaveReplay,
     MenuItem::Replay,
     MenuItem::Hud,
     MenuItem::HudSettings,
+    MenuItem::Borderless,
     MenuItem::OpenFolder,
     MenuItem::SettingsPage,
     MenuItem::Quit,
@@ -118,7 +120,7 @@ const HUD_ITEMS: [MenuItem; 11] = [
     MenuItem::Metric(Metric::Ram),
 ];
 
-const SETTINGS_ITEMS: [MenuItem; 10] = [
+const SETTINGS_ITEMS: [MenuItem; 11] = [
     MenuItem::Back,
     MenuItem::ReplayLength,
     MenuItem::RecordingFps,
@@ -129,6 +131,7 @@ const SETTINGS_ITEMS: [MenuItem; 10] = [
     MenuItem::Autostart,
     MenuItem::ReplayOnStart,
     MenuItem::HudOnStart,
+    MenuItem::Uninstall,
 ];
 
 const HOTKEY_ITEMS: [MenuItem; 7] = [
@@ -196,10 +199,17 @@ pub struct App {
     timer_running: bool,
     last_target: HWND,
     autostart: bool,
+    borderless: Vec<crate::borderless::Original>,
 }
 
 impl App {
-    pub fn new(config: Config, hud_hwnd: HWND, menu_hwnd: HWND, notice_hwnd: HWND) -> Result<Self> {
+    pub fn new(
+        config: Config,
+        hud_hwnd: HWND,
+        menu_hwnd: HWND,
+        notice_hwnd: HWND,
+        greeting: Option<String>,
+    ) -> Result<Self> {
         let painter = Painter::new()?;
         let hud = painter.window(hud_hwnd)?;
         let menu = painter.window(menu_hwnd)?;
@@ -225,12 +235,16 @@ impl App {
             timer_running: false,
             last_target: HWND::default(),
             autostart: crate::autostart::is_enabled(),
+            borderless: Vec::new(),
             config,
         };
 
         app.register_hotkeys();
+        crate::borderless::watch_foreground(hud_hwnd);
         if let Some(first_note) = app.notes.first() {
             app.show_toast(first_note.clone());
+        } else if let Some(greeting) = greeting {
+            app.show_toast(greeting);
         } else {
             app.show_toast(format!(
                 "Featherlay запущен — меню: {}",
@@ -307,7 +321,7 @@ impl App {
         match action {
             Action::Menu => {
                 if self.menu_state.is_some() {
-                    self.close_menu(true);
+                    self.close_menu();
                 } else {
                     self.open_menu();
                 }
@@ -321,6 +335,7 @@ impl App {
     }
 
     pub fn on_timer(&mut self) {
+        self.close_menu_if_left();
         if let Some(stats) = &mut self.stats {
             self.snapshot = stats.sample();
         }
@@ -338,6 +353,68 @@ impl App {
             self.toast = None;
         }
         self.refresh();
+    }
+
+    /// A remembered game is made borderless as soon as its window comes to the front.
+    pub fn on_foreground(&mut self, hwnd: HWND) {
+        if self.config.borderless_games.is_empty() {
+            return;
+        }
+        let game = game_id(hwnd);
+        if !self.config.borderless_games.contains(&game)
+            || !crate::borderless::can_make_borderless(hwnd)
+        {
+            return;
+        }
+        self.apply_borderless(hwnd);
+    }
+
+    fn apply_borderless(&mut self, hwnd: HWND) {
+        match crate::borderless::make_borderless(hwnd) {
+            Ok(original) => {
+                self.borderless.retain(|known| known.hwnd != hwnd);
+                self.borderless.push(original);
+            }
+            Err(error) => {
+                crate::notify::log(&format!("Окно без рамки: {error}"));
+                self.show_toast(
+                    "Не удалось убрать рамку: игра запущена от администратора или не разрешает это"
+                        .into(),
+                );
+            }
+        }
+    }
+
+    fn toggle_borderless(&mut self, hwnd: HWND) {
+        let game = game_id(hwnd);
+        if game == "desktop" {
+            return;
+        }
+        if let Some(index) = self
+            .config
+            .borderless_games
+            .iter()
+            .position(|known| *known == game)
+        {
+            self.config.borderless_games.remove(index);
+            for original in self
+                .borderless
+                .extract_if(.., |original| game_id(original.hwnd) == game)
+            {
+                crate::borderless::restore(&original);
+            }
+        } else {
+            self.config.borderless_games.push(game);
+            if crate::borderless::can_make_borderless(hwnd) {
+                self.apply_borderless(hwnd);
+            } else if !crate::borderless::is_borderless(hwnd) {
+                self.show_toast(
+                    "Переключите игру в режим «Окно» — Featherlay развернёт его без рамки".into(),
+                );
+            }
+        }
+        self.config
+            .save_setting("borderless_games", &self.config.borderless_games.join(", "));
     }
 
     pub fn on_notices(&mut self) {
@@ -573,7 +650,10 @@ impl App {
     }
 
     fn update_timer(&mut self) {
-        let needed = self.hud_enabled || self.toast.is_some() || self.recording_since.is_some();
+        let needed = self.hud_enabled
+            || self.toast.is_some()
+            || self.recording_since.is_some()
+            || self.menu_state.is_some();
         if needed == self.timer_running {
             return;
         }
@@ -715,42 +795,31 @@ impl App {
             self.menu_state = None;
             return;
         }
-        unsafe {
-            let _ = ShowWindow(self.menu.hwnd, SW_SHOW);
-            let _ = SetWindowPos(
-                self.menu.hwnd,
-                Some(HWND_TOPMOST),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
-            );
-            // Allowed without flashing: a hotkey press grants this process foreground rights.
-            let _ = SetForegroundWindow(self.menu.hwnd);
-        }
+        show_on_top(self.menu.hwnd);
+        crate::keyboard::start(self.menu.hwnd);
         self.update_timer();
     }
 
-    fn close_menu(&mut self, restore_focus: bool) {
+    fn close_menu(&mut self) {
         let Some(state) = self.menu_state.take() else {
             return;
         };
+        crate::keyboard::stop();
         if state.capturing.is_some() {
             self.register_hotkeys();
         }
-        unsafe {
-            let _ = ShowWindow(self.menu.hwnd, SW_HIDE);
-            if restore_focus && !state.previous_foreground.is_invalid() {
-                let _ = SetForegroundWindow(state.previous_foreground);
-            }
-        }
+        hide(self.menu.hwnd);
     }
 
-    pub fn on_menu_lost_focus(&mut self) {
-        let menu_is_foreground = unsafe { GetForegroundWindow() } == self.menu.hwnd;
-        if !menu_is_foreground {
-            self.close_menu(false);
+    /// The menu never takes focus, so switching to another window (Alt+Tab, a click
+    /// elsewhere) is noticed on the timer instead of through deactivation.
+    fn close_menu_if_left(&mut self) {
+        let Some(state) = &self.menu_state else {
+            return;
+        };
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground != state.previous_foreground && foreground != self.menu.hwnd {
+            self.close_menu();
         }
     }
 
@@ -843,6 +912,26 @@ impl App {
                 row("Мониторинг", hint, color)
             }
             MenuItem::HudSettings => row("Настроить мониторинг", "›".into(), ui::MUTED),
+            MenuItem::Borderless => {
+                let target = self
+                    .menu_state
+                    .as_ref()
+                    .map_or(HWND::default(), |state| state.previous_foreground);
+                let game = game_id(target);
+                if game == "desktop" {
+                    (
+                        "Окно игры без рамки".into(),
+                        "нет игры".into(),
+                        ui::MUTED,
+                        false,
+                    )
+                } else {
+                    toggle(
+                        "Окно игры без рамки",
+                        self.config.borderless_games.contains(&game),
+                    )
+                }
+            }
             MenuItem::OpenFolder => row("Открыть папку с записями", String::new(), ui::MUTED),
             MenuItem::SettingsPage => row("Настройки", "›".into(), ui::MUTED),
             MenuItem::Quit => row("Выход", String::new(), ui::MUTED),
@@ -899,6 +988,7 @@ impl App {
                 ui::TEXT,
             ),
             MenuItem::HotkeysPage => row("Горячие клавиши", "›".into(), ui::MUTED),
+            MenuItem::Uninstall => row("Удалить Featherlay", "с компьютера".into(), ui::MUTED),
             MenuItem::Hotkey(action) if capturing == Some(action) => row(
                 action_title(action),
                 "нажмите сочетание…".into(),
@@ -1066,7 +1156,7 @@ impl App {
         }
         match key {
             VK_ESCAPE if state.page != MenuPage::Main => self.activate(MenuItem::Back, true),
-            VK_ESCAPE => self.close_menu(true),
+            VK_ESCAPE => self.close_menu(),
             VK_UP => {
                 state.hover = (state.hover + count - 1) % count;
                 let _ = self.render_menu();
@@ -1095,13 +1185,11 @@ impl App {
             self.finish_capture();
             return;
         }
-        if matches!(
-            key,
-            VK_SHIFT | VK_CONTROL | VK_MENU | VK_LWIN | VK_RWIN | VK_CAPITAL
-        ) {
+        if crate::keyboard::is_modifier(key) {
             return;
         }
-        let pressed = |vk: VIRTUAL_KEY| unsafe { GetKeyState(vk.0 as i32) } < 0;
+        // The menu has no keyboard focus, so only the asynchronous state is up to date.
+        let pressed = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0;
         let mut modifiers = HOT_KEY_MODIFIERS(0);
         for (vk, flag) in [
             (VK_CONTROL, MOD_CONTROL),
@@ -1142,6 +1230,7 @@ impl App {
         if let Some(state) = &mut self.menu_state {
             state.capturing = None;
         }
+        crate::keyboard::set_capturing(false);
         self.register_hotkeys();
         self.refresh();
     }
@@ -1175,19 +1264,28 @@ impl App {
     fn activate(&mut self, item: MenuItem, forward: bool) {
         match item {
             MenuItem::Screenshot => {
-                self.close_menu(true);
+                self.close_menu();
                 self.take_screenshot();
             }
             MenuItem::Recording => self.toggle_recording(),
             MenuItem::SaveReplay => {
                 if self.replay_enabled {
-                    self.close_menu(true);
+                    self.close_menu();
                     self.save_replay();
                 }
             }
             MenuItem::Replay => self.toggle_replay(),
             MenuItem::Hud => self.toggle_hud(),
             MenuItem::HudSettings => self.open_page(MenuPage::Hud, 0),
+            MenuItem::Borderless => {
+                if let Some(target) = self
+                    .menu_state
+                    .as_ref()
+                    .map(|state| state.previous_foreground)
+                {
+                    self.toggle_borderless(target);
+                }
+            }
             MenuItem::SettingsPage => self.open_page(MenuPage::Settings, 0),
             MenuItem::HotkeysPage => self.open_page(MenuPage::Hotkeys, 0),
             MenuItem::Back => self.go_back(),
@@ -1213,7 +1311,7 @@ impl App {
                 self.sync_fps();
             }
             MenuItem::AllowFps => {
-                self.close_menu(true);
+                self.close_menu();
                 self.show_toast("Подтвердите запрос Windows на права администратора".into());
                 crate::access::request(self.notifier.clone());
             }
@@ -1258,7 +1356,7 @@ impl App {
                 Err(error) => self.show_toast(format!("Не удалось изменить автозапуск: {error}")),
             },
             MenuItem::OutputFolder => {
-                self.close_menu(false);
+                self.close_menu();
                 match pick_folder(&self.config.output_dir) {
                     Ok(Some(folder)) => {
                         self.config
@@ -1278,14 +1376,24 @@ impl App {
                 if let Some(state) = &mut self.menu_state {
                     state.capturing = Some(action);
                 }
+                crate::keyboard::set_capturing(true);
+            }
+            MenuItem::Uninstall => {
+                self.close_menu();
+                if crate::install::confirm_uninstall() {
+                    match crate::install::uninstall() {
+                        Ok(()) => unsafe { PostQuitMessage(0) },
+                        Err(error) => self.show_toast(format!("Не удалось удалить: {error}")),
+                    }
+                }
             }
             MenuItem::OpenFolder => {
-                self.close_menu(false);
+                self.close_menu();
                 let _ = std::fs::create_dir_all(&self.config.output_dir);
                 shell_open(&HSTRING::from(self.config.output_dir.as_path()));
             }
             MenuItem::Quit => {
-                self.close_menu(true);
+                self.close_menu();
                 unsafe { PostQuitMessage(0) };
             }
         }
@@ -1471,6 +1579,21 @@ fn monitor_geometry(monitor: HMONITOR) -> ((i32, i32, i32, i32), f32) {
         (rect.left, rect.top, rect.right, rect.bottom),
         dpi_x as f32 / 96.0,
     )
+}
+
+/// How a game is remembered for borderless mode: its exe name, except for Java games,
+/// which all run as java.exe and are told apart by window title ("java:cristalix").
+fn game_id(hwnd: HWND) -> String {
+    let name = app_name(hwnd).to_lowercase();
+    if name != "java" && name != "javaw" {
+        return name;
+    }
+    let mut title = [0u16; 256];
+    let length = unsafe { GetWindowTextW(hwnd, &mut title) } as usize;
+    let title = String::from_utf16_lossy(&title[..length])
+        .to_lowercase()
+        .replace(',', " ");
+    format!("java:{}", title.trim())
 }
 
 /// File name prefix from the foreground program, e.g. "eldenring 2026-12-10 21-04-33.mp4".
