@@ -169,6 +169,8 @@ struct MenuState {
     previous_foreground: HWND,
     hover: usize,
     scale: f32,
+    /// Set once the menu is on screen and has the game's input.
+    takeover: Option<crate::menu_input::Takeover>,
 }
 
 struct Session {
@@ -199,8 +201,8 @@ pub struct App {
     timer_running: bool,
     last_target: HWND,
     autostart: bool,
-    borderless: Vec<crate::borderless::Original>,
-    extended: Vec<crate::borderless::Extended>,
+    borderless: Vec<crate::game_window::Original>,
+    extended: Vec<crate::game_window::Extended>,
 }
 
 impl App {
@@ -242,7 +244,7 @@ impl App {
         };
 
         app.register_hotkeys();
-        crate::borderless::watch_foreground(hud_hwnd);
+        crate::game_window::watch_foreground(hud_hwnd);
         if let Some(first_note) = app.notes.first() {
             app.show_toast(first_note.clone());
         } else if let Some(greeting) = greeting {
@@ -364,7 +366,7 @@ impl App {
         }
         let game = game_id(hwnd);
         if !self.config.borderless_games.contains(&game)
-            || !crate::borderless::can_make_borderless(hwnd)
+            || !crate::game_window::can_make_borderless(hwnd)
         {
             return;
         }
@@ -372,7 +374,7 @@ impl App {
     }
 
     fn apply_borderless(&mut self, hwnd: HWND) {
-        match crate::borderless::make_borderless(hwnd) {
+        match crate::game_window::make_borderless(hwnd) {
             Ok(original) => {
                 self.borderless.retain(|known| known.hwnd != hwnd);
                 self.borderless.push(original);
@@ -403,13 +405,13 @@ impl App {
                 .borderless
                 .extract_if(.., |original| game_id(original.hwnd) == game)
             {
-                crate::borderless::restore(&original);
+                crate::game_window::restore(&original);
             }
         } else {
             self.config.borderless_games.push(game);
-            if crate::borderless::can_make_borderless(hwnd) {
+            if crate::game_window::can_make_borderless(hwnd) {
                 self.apply_borderless(hwnd);
-            } else if !crate::borderless::is_borderless(hwnd) {
+            } else if !crate::game_window::is_borderless(hwnd) {
                 self.show_toast(
                     "Переключите игру в режим «Окно» — Featherlay развернёт его без рамки".into(),
                 );
@@ -793,21 +795,21 @@ impl App {
             }
             return;
         }
-        self.extended.retain(crate::borderless::Extended::is_open);
+        self.extended.retain(crate::game_window::Extended::is_open);
         let game = self.target_window();
         let known = self.extended.iter().position(|window| window.hwnd == game);
         let needs_extending = match known {
             // Games snap back to the exact screen size when restored after Alt+Tab.
-            Some(_) => crate::borderless::covers_monitor(game),
+            Some(_) => crate::game_window::covers_monitor(game),
             None => matches!(
-                crate::borderless::game_screen(game),
-                crate::borderless::GameScreen::OpenGlExclusive
+                crate::game_window::game_screen(game),
+                crate::game_window::GameScreen::OpenGlExclusive
             ),
         };
         if !needs_extending {
             return;
         }
-        match crate::borderless::extend_past_screen(game) {
+        match crate::game_window::extend_past_screen(game) {
             Ok(window) => match known {
                 Some(index) => self.extended[index] = window,
                 None => self.extended.push(window),
@@ -819,8 +821,8 @@ impl App {
     fn open_menu(&mut self) {
         let previous_foreground = self.target_window();
         if matches!(
-            crate::borderless::game_screen(previous_foreground),
-            crate::borderless::GameScreen::Exclusive
+            crate::game_window::game_screen(previous_foreground),
+            crate::game_window::GameScreen::Exclusive
         ) {
             // Nothing shows over an exclusive game, and an invisible menu would only take
             // the game's keys and clicks.
@@ -836,6 +838,7 @@ impl App {
             previous_foreground,
             hover: 0,
             scale,
+            takeover: None,
         });
         if let Err(error) = self.render_menu() {
             crate::notify::log(&format!("Меню: {error}"));
@@ -844,7 +847,10 @@ impl App {
         }
         self.sync_game_screen();
         show_on_top(self.menu.hwnd);
-        crate::keyboard::start(self.menu.hwnd);
+        let takeover = crate::menu_input::take_over(self.menu.hwnd, previous_foreground);
+        if let Some(state) = &mut self.menu_state {
+            state.takeover = Some(takeover);
+        }
         self.update_timer();
     }
 
@@ -852,16 +858,18 @@ impl App {
         let Some(state) = self.menu_state.take() else {
             return;
         };
-        crate::keyboard::stop();
+        hide(self.menu.hwnd);
+        if let Some(takeover) = state.takeover {
+            crate::menu_input::give_back(takeover);
+        }
         if state.capturing.is_some() {
             self.register_hotkeys();
         }
-        hide(self.menu.hwnd);
         self.sync_game_screen();
     }
 
-    /// The menu never takes focus, so switching to another window (Alt+Tab, a click
-    /// elsewhere) is noticed on the timer instead of through deactivation.
+    /// The menu never takes focus, so switching to another window (Alt+Tab, the Windows
+    /// key) is noticed on the timer instead of through deactivation.
     fn close_menu_if_left(&mut self) {
         let Some(state) = &self.menu_state else {
             return;
@@ -1234,7 +1242,7 @@ impl App {
             self.finish_capture();
             return;
         }
-        if crate::keyboard::is_modifier(key) {
+        if crate::menu_input::is_modifier(key) {
             return;
         }
         // The menu has no keyboard focus, so only the asynchronous state is up to date.
@@ -1279,7 +1287,7 @@ impl App {
         if let Some(state) = &mut self.menu_state {
             state.capturing = None;
         }
-        crate::keyboard::set_capturing(false);
+        crate::menu_input::set_capturing(false);
         self.register_hotkeys();
         self.refresh();
     }
@@ -1425,7 +1433,7 @@ impl App {
                 if let Some(state) = &mut self.menu_state {
                     state.capturing = Some(action);
                 }
-                crate::keyboard::set_capturing(true);
+                crate::menu_input::set_capturing(true);
             }
             MenuItem::Uninstall => {
                 self.close_menu();

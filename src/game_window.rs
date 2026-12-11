@@ -1,7 +1,9 @@
-//! Borderless fullscreen for games that only offer "windowed" or exclusive fullscreen.
+//! What Featherlay does to game windows so its overlay can be seen over them.
+//!
 //! Exclusive fullscreen bypasses the desktop compositor, so no overlay window can appear
-//! over it; a captionless window covering the monitor looks the same and keeps the overlay
-//! visible.
+//! over it. Games that offer only "windowed" or exclusive fullscreen can be made
+//! borderless: a captionless window covering the monitor looks the same and keeps the
+//! overlay visible.
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 
@@ -171,12 +173,17 @@ fn screen_is_exclusive() -> bool {
 /// Minecraft and other games built on GLFW or LWJGL draw with OpenGL. The window class
 /// tells that without opening the game's process, which anti-cheats object to.
 fn draws_with_opengl(hwnd: HWND) -> bool {
+    matches!(window_class(hwnd).as_str(), "GLFW30" | "LWJGL")
+}
+
+pub fn uses_glfw(hwnd: HWND) -> bool {
+    window_class(hwnd) == "GLFW30"
+}
+
+fn window_class(hwnd: HWND) -> String {
     let mut class = [0u16; 32];
     let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
-    matches!(
-        String::from_utf16_lossy(&class[..length]).as_str(),
-        "GLFW30" | "LWJGL"
-    )
+    String::from_utf16_lossy(&class[..length])
 }
 
 /// A game window made one row taller than its monitor, and the size to put back.

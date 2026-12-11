@@ -3,13 +3,13 @@
 mod access;
 mod app;
 mod autostart;
-mod borderless;
 mod capture;
 mod config;
 mod fps;
+mod game_window;
 mod hud;
 mod install;
-mod keyboard;
+mod menu_input;
 mod notify;
 mod recorder;
 mod stats;
@@ -165,10 +165,15 @@ unsafe extern "system" fn window_proc(
             WM_HOTKEY => app.on_hotkey(app::wparam_to_hotkey(wparam)),
             WM_TIMER => app.on_timer(),
             WM_APP_NOTICE => app.on_notices(),
-            borderless::WM_APP_FOREGROUND => app.on_foreground(HWND(wparam.0 as *mut _)),
-            WM_MOUSEMOVE => app.on_menu_mouse_move(app::lparam_y(lparam)),
-            WM_LBUTTONUP => app.on_menu_click(app::lparam_y(lparam)),
-            keyboard::WM_APP_MENU_KEY => app.on_menu_key(VIRTUAL_KEY(wparam.0 as u16)),
+            game_window::WM_APP_FOREGROUND => app.on_foreground(HWND(wparam.0 as *mut _)),
+            menu_input::WM_APP_MENU_KEY => app.on_menu_key(VIRTUAL_KEY(wparam.0 as u16)),
+            menu_input::WM_APP_MENU_POINTER => app.on_menu_mouse_move(app::lparam_y(lparam)),
+            menu_input::WM_APP_MENU_CLICK => app.on_menu_click(app::lparam_y(lparam)),
+            // Only if the mouse hook could not be installed.
+            WM_MOUSEMOVE if !menu_input::owns_mouse() => {
+                app.on_menu_mouse_move(app::lparam_y(lparam))
+            }
+            WM_LBUTTONUP if !menu_input::owns_mouse() => app.on_menu_click(app::lparam_y(lparam)),
             _ => return false,
         }
         true
