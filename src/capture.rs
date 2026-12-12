@@ -241,14 +241,24 @@ pub fn save_png(path: &Path, width: u32, height: u32, bgra: &[u8]) -> Result<()>
         let frame = frame.ok_or_else(|| windows::core::Error::from(E_FAIL))?;
         frame.Initialize(options.as_ref())?;
         frame.SetSize(width, height)?;
-        // BGR without alpha: the desktop alpha channel is undefined and would make pixels transparent.
-        let mut format = GUID_WICPixelFormat32bppBGR;
+        // The PNG encoder has no 32bppBGR and would quietly switch to 24bppBGR, reading our
+        // 4-byte pixels as 3-byte ones. The desktop alpha is undefined anyway, so drop it here.
+        let mut format = GUID_WICPixelFormat24bppBGR;
         frame.SetPixelFormat(&mut format)?;
-        frame.WritePixels(height, width * 4, bgra)?;
+        if format != GUID_WICPixelFormat24bppBGR {
+            return Err(windows::core::Error::new(E_FAIL, "PNG без 24-битного BGR"));
+        }
+        frame.WritePixels(height, width * 3, &bgra_to_bgr(bgra))?;
         frame.Commit()?;
         encoder.Commit()?;
     }
     Ok(())
+}
+
+fn bgra_to_bgr(bgra: &[u8]) -> Vec<u8> {
+    bgra.chunks_exact(4)
+        .flat_map(|pixel| [pixel[0], pixel[1], pixel[2]])
+        .collect()
 }
 
 /// One-off screenshot when no recording session is running.
@@ -266,4 +276,15 @@ pub fn grab_screenshot(monitor: HMONITOR, path: &Path) -> Result<()> {
     }
     let pixels = duplicator.read_pixels(&target)?;
     save_png(path, duplicator.width, duplicator.height, &pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drops_the_alpha_byte_of_every_pixel() {
+        let bgra = [1, 2, 3, 255, 4, 5, 6, 0];
+        assert_eq!(bgra_to_bgr(&bgra), [1, 2, 3, 4, 5, 6]);
+    }
 }

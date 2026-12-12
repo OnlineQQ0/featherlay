@@ -51,7 +51,9 @@ impl VideoPipeline {
                 .ResetDevice(device, token)
                 .context("DXGI device manager")?;
 
-            let input_type = video_type(&MFVideoFormat_RGB32, width, height, fps)?;
+            // ARGB32 pool textures are B8G8R8A8 like the duplicated desktop. RGB32 would give
+            // B8G8R8X8, and CopyResource between the two silently copies nothing.
+            let input_type = video_type(&MFVideoFormat_ARGB32, width, height, fps)?;
 
             let mut raw = std::ptr::null_mut();
             MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut raw)?;
@@ -113,7 +115,7 @@ impl VideoPipeline {
             let video = writer.AddStream(&output_type).context("поток H.264")?;
             writer
                 .SetInputMediaType(video, &self.input_type, None::<&IMFAttributes>)
-                .context("вход энкодера RGB32")?;
+                .context("вход энкодера ARGB32")?;
 
             let audio = if with_audio {
                 Some(add_aac_stream(&writer)?)
